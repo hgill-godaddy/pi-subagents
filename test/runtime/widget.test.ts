@@ -30,6 +30,21 @@ function makeRunningSubagent(index: number): RunningSubagent {
 }
 
 describe("widget manager direct module tests", () => {
+	it("drops the extension context on reset before late watcher updates", () => {
+		const widget = new SubagentWidgetManager(() => []);
+		let stale = false;
+		const ctx = {
+			get hasUI() {
+				if (stale) throw new Error("stale context");
+				return false;
+			},
+		} as never;
+		widget.attachContext(ctx);
+		stale = true;
+		widget.reset();
+		assert.doesNotThrow(() => widget.update());
+	});
+
 	it("renders nothing when no subagents are running", () => {
 		const widget = new SubagentWidgetManager(() => []);
 		assert.deepEqual(widget.renderForTest(), []);

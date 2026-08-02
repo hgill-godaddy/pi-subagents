@@ -100,6 +100,7 @@ export class SubagentWidgetManager {
 			clearInterval(this.widgetInterval);
 			this.widgetInterval = null;
 		}
+		this.latestCtx = null;
 		this.widgetFrame = 0;
 	}
 
