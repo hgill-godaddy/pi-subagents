@@ -28,6 +28,7 @@ import {
 	type SubagentSessionMode,
 } from "./session/session-files.ts";
 import { isMuxAvailable, muxSetupHint } from "./mux.ts";
+import { reportNamedHerdrAgent } from "./mux/herdr-agent.ts";
 import type { SubagentParamsInput } from "./types.ts";
 import {
 	formatElapsed,
@@ -215,6 +216,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 			resetSubagentBatchStopRequest();
 			applySubagentLineage(ctx);
 			attachWidgetContext(ctx);
+			reportNamedHerdrAgent(rootAgentRuntime?.name);
 
 			// Restrict active tools in orchestrator mode
 			if (ORCHESTRATOR_MODE) {
