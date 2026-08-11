@@ -2,6 +2,7 @@ import { existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { getArtifactStorageRoot } from "../artifact-storage.ts";
+import type { EventBus } from "@earendil-works/pi-coding-agent";
 import type { AgentDefaults } from "../agents/definitions.ts";
 import { loadAgentDefaults as loadAgentDefaultsFromDefinitions } from "../agents/definitions.ts";
 
@@ -41,6 +42,7 @@ export interface SubagentLaunchContext {
 		getLeafId?(): string | null;
 	};
 	cwd: string;
+	events?: EventBus;
 	modelRegistry?: ModelRegistryLike;
 
 	launchToolCallId?: string;
@@ -77,12 +79,14 @@ function loadAgentDefaults(
 	agentName: string,
 	cwdHint: string | null | undefined,
 	baseCwd: string,
+	events?: EventBus,
 ): AgentDefaults | null {
 	return loadAgentDefaultsFromDefinitions(
 		agentName,
 		cwdHint,
 		baseCwd,
 		resolveSubagentCwd,
+		events,
 	);
 }
 
@@ -92,7 +96,7 @@ export async function prepareSubagentLaunch(
 	mode: ResumeMode = "background",
 ): Promise<PreparedSubagentLaunch> {
 	const agentDefs = params.agent
-		? loadAgentDefaults(params.agent, params.cwd, ctx.cwd)
+		? loadAgentDefaults(params.agent, params.cwd, ctx.cwd, ctx.events)
 		: null;
 	// Preserve the original agent-level auto-exit before any headless-mode override
 	// so that persisted metadata always reflects the agent file, not the runtime override.
@@ -320,6 +324,9 @@ export function buildPersistedSubagentLaunchMetadata(
 		...(params.title ? { title: params.title } : {}),
 		...(prepared.sessionTitle ? { sessionTitle: prepared.sessionTitle } : {}),
 		...(params.agent ? { agent: params.agent } : {}),
+		...(prepared.agentDefs?.sourceMetadata
+			? { agentSource: prepared.agentDefs.sourceMetadata }
+			: {}),
 		mode,
 		sessionMode,
 		...(prepared.agentAutoExit !== undefined
@@ -387,12 +394,17 @@ export function getBaseSubagentEnvVars(
 		agentDefs: AgentDefaults | null,
 	) => SubagentSessionMode,
 ): Record<string, string> {
-	const envVars: Record<string, string> = { PI_PACKAGE_DIR: "" };
+	// A named root agent belongs only to the top-level Pi process. Clear the
+	// inherited selector before launching children so child definitions retain
+	// their own role and do not accidentally reconfigure the root session.
+	const envVars: Record<string, string> = { PI_PACKAGE_DIR: "", PI_MAIN_AGENT: "" };
 	// Merge user-configured env vars from frontmatter first,
 	// so internal PI vars below can override them if needed.
 	if (prepared.agentDefs?.env) {
 		Object.assign(envVars, parseEnvString(prepared.agentDefs.env));
 	}
+	// The selector is process-role state, not an agent-configurable child env.
+	envVars.PI_MAIN_AGENT = "";
 	if (prepared.runtimePaths.localAgentConfigDir) {
 		envVars.PI_CODING_AGENT_DIR = prepared.runtimePaths.localAgentConfigDir;
 	} else if (process.env.PI_CODING_AGENT_DIR) {

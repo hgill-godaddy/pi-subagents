@@ -28,6 +28,7 @@ import {
 	type SubagentSessionMode,
 } from "./session/session-files.ts";
 import { isMuxAvailable, muxSetupHint } from "./mux.ts";
+import { reportNamedHerdrAgent } from "./mux/herdr-agent.ts";
 import type { SubagentParamsInput } from "./types.ts";
 import {
 	formatElapsed,
@@ -75,31 +76,67 @@ import { registerSubagentResumeTool } from "./tools/resume-tool.ts";
 import { markInitialPromptLaunchComplete, registerSubagentCoreTools } from "./tools/subagent-tools.ts";
 import { traceSubagentLaunch } from "./launch/trace.ts";
 import { registerSubagentsView } from "./tools/subagents-view.ts";
+import { discoverExternalAgentSources } from "./agents/external-sources.ts";
+import { ROOT_AGENT_FLAG } from "./agents/root-agent.ts";
+import {
+	applyRootAgentPolicy,
+	buildRootPrompt,
+	getRequestedRootAgentSelection,
+	prepareRootAgent,
+	registerRootAgentCommand,
+	shouldSubmitRootInitialPrompt,
+	type RootAgentRuntime,
+} from "./agents/root-agent-runtime.ts";
 
 export { markSubagentBatchBlocking as markSubagentBatchBlockingForTest } from "./runtime/state.ts";
 export { requestSubagentBatchStop as requestSubagentBatchStopForTest } from "./runtime/state.ts";
 export { getSubagentBatchStopMetadata as getSubagentBatchStopMetadataForTest } from "./runtime/state.ts";
 export { shouldAwaitSubagentLaunch as shouldAwaitSubagentLaunchForTest } from "./runtime/running-registry.ts";
 export { classifyAssistantMessageForMixedBatch as classifyAssistantMessageForMixedBatchForTest } from "./runtime/batch-classifier.ts";
+export {
+	ROOT_AGENT_ENV,
+	ROOT_AGENT_FLAG,
+	ROOT_AGENT_CONFIG_FILE,
+	buildRootSystemPrompt,
+	clearRootAgentCommandSelection,
+	getRootAgentCommandSelection,
+	getRootAgentConfigPaths,
+	getRootAgentDeferredFields,
+	getRootAgentDiagnostic,
+	parseRootToolNames,
+	readRootAgentConfig,
+	resolveRootAgentName,
+	resolveRootAgentSelection,
+	resolveRootModel,
+	resolveRootToolNames,
+} from "./agents/root-agent.ts";
+export {
+	getRequestedRootAgentSelection,
+	registerRootAgentCommand,
+	shouldSubmitRootInitialPrompt,
+} from "./agents/root-agent-runtime.ts";
 export * from "./testing/test-helpers.ts";
 
 export function loadAgentDefaults(
 	agentName: string,
 	cwdHint?: string | null,
 	baseCwd = process.cwd(),
+	events?: ExtensionAPI["events"],
 ): AgentDefaults | null {
 	return loadAgentDefaultsFromDefinitions(
 		agentName,
 		cwdHint,
 		baseCwd,
 		resolveSubagentCwd,
+		events,
 	);
 }
 
 function getAgentListEntries(
 	baseCwd = process.cwd(),
+	events?: ExtensionAPI["events"],
 ): AgentListEntry[] {
-	return getAgentListEntriesFromDefinitions(baseCwd, resolveTaskSessionMode);
+	return getAgentListEntriesFromDefinitions(baseCwd, resolveTaskSessionMode, events);
 }
 
 function resolveEffectiveSessionMode(
@@ -138,6 +175,19 @@ function muxUnavailableResult(kind: "subagents" | "tab-title" = "subagents") {
 }
 
 export default function subagentsExtension(pi: ExtensionAPI) {
+	// `--agent` is registered by the extension so it works in Pi's normal CLI
+	// parser. PI_MAIN_AGENT remains useful for shell aliases and CI/print mode.
+	if (typeof pi.registerFlag === "function") {
+		try {
+			pi.registerFlag(ROOT_AGENT_FLAG, {
+				type: "string",
+				description: "Use a named agent definition as the main Pi agent",
+			});
+		} catch {
+			// A host may already own this flag. Environment selection still works.
+		}
+	}
+
 	function attachWidgetContext(ctx: ExtensionContext) {
 		widgetManager.attachContext(ctx);
 	}
@@ -154,51 +204,135 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 	const ORCHESTRATOR_MODE = process.env.PI_ORCHESTRATOR_MODE === "1";
 	const ORCHESTRATOR_ALLOWED_TOOLS = ORCHESTRATOR_ALLOWED_TOOL_NAMES;
 	let latestContext: ExtensionContext | undefined;
+	let rootAgentRuntime: RootAgentRuntime | null = null;
+	let rootInitialPromptPending = false;
+	let rootInitialPromptSubmitted = false;
+	let rootInitialPromptSessionId: string | undefined;
 
 	// Capture the UI context early so the widget keeps a stable slot above tasks.
 	pi.on("session_start", (event, ctx) => {
 		latestContext = ctx;
-		resetSubagentBatchStopRequest();
-		applySubagentLineage(ctx);
-		attachWidgetContext(ctx);
+		const continueSessionStart = () => {
+			resetSubagentBatchStopRequest();
+			applySubagentLineage(ctx);
+			attachWidgetContext(ctx);
+			reportNamedHerdrAgent(rootAgentRuntime?.name);
 
-		// Restrict active tools in orchestrator mode
-		if (ORCHESTRATOR_MODE) {
-			const allTools = pi.getAllTools().map((t: { name: string }) => t.name);
-			const allowed = allTools.filter((t: string) =>
-				ORCHESTRATOR_ALLOWED_TOOLS.has(t),
-			);
-			pi.setActiveTools(allowed);
-		}
+			// Restrict active tools in orchestrator mode
+			if (ORCHESTRATOR_MODE) {
+				const allTools = pi.getAllTools().map((t: { name: string }) => t.name);
+				const allowed = allTools.filter((t: string) =>
+					ORCHESTRATOR_ALLOWED_TOOLS.has(t),
+				);
+				pi.setActiveTools(allowed);
+			}
 
-		if (!shouldRegister(SUBAGENT_TOOL_NAME)) return;
+			if (!shouldRegister(SUBAGENT_TOOL_NAME)) return;
 
-		// Reset the cached signature on every fresh session so module-level state
-		// does not leak between sessions. The reload path still uses the cached
-		// signature to avoid duplicating the notification within the same session.
-		if (event.reason !== "reload") {
-			lastAmbientRosterSignature = null;
-		}
+			// Reset the cached signature on every fresh session so module-level state
+			// does not leak between sessions. The reload path still uses the cached
+			// signature to avoid duplicating the notification within the same session.
+			if (event.reason !== "reload") {
+				lastAmbientRosterSignature = null;
+			}
 
-		const entries = getAgentListEntries(ctx.cwd);
-		const signature = getAgentListSignature(entries);
-		if (entries.length === 0) {
-			if (event.reason === "reload") pendingAmbientRoster = null;
-			lastAmbientRosterSignature = null;
-			return;
-		}
+			const entries = getAgentListEntries(ctx.cwd, pi.events);
+			const signature = getAgentListSignature(entries);
+			if (entries.length === 0) {
+				if (event.reason === "reload") pendingAmbientRoster = null;
+				lastAmbientRosterSignature = null;
+				return;
+			}
 
-		if (signature === lastAmbientRosterSignature) {
-			pendingAmbientRoster = null;
-			return;
-		}
+			if (signature === lastAmbientRosterSignature) {
+				pendingAmbientRoster = null;
+				return;
+			}
 
-		pendingAmbientRoster = {
-			signature,
-			content: renderAgentListReminder(entries),
-			entries,
-			supersedes: event.reason === "reload" ? true : undefined,
+			pendingAmbientRoster = {
+				signature,
+				content: renderAgentListReminder(entries),
+				entries,
+				supersedes: event.reason === "reload" ? true : undefined,
+			};
 		};
+
+		const rootSelection = getRequestedRootAgentSelection(pi, ctx.cwd);
+		for (const diagnostic of rootSelection.diagnostics) {
+			if (typeof ctx.ui?.notify === "function") ctx.ui.notify(diagnostic, "warning");
+		}
+		const requestedRootAgent = rootSelection.name;
+		if (!requestedRootAgent) {
+			// Older/fake ExtensionAPI implementations and ordinary sessions retain
+			// the original synchronous startup path exactly.
+			rootAgentRuntime = null;
+			rootInitialPromptPending = false;
+			if (!pi.events) return continueSessionStart();
+			return discoverExternalAgentSources(
+				pi.events,
+				ctx.cwd,
+				event.reason,
+				ctx.isProjectTrusted(),
+			)
+				.then(continueSessionStart)
+				.catch(continueSessionStart);
+		}
+
+		const finishSessionStart = async () => {
+			rootAgentRuntime = await prepareRootAgent(pi, ctx, requestedRootAgent, rootSelection);
+			await applyRootAgentPolicy(pi, ctx, rootAgentRuntime, ORCHESTRATOR_MODE);
+			const result = continueSessionStart();
+			const sessionId = typeof ctx.sessionManager.getSessionId === "function"
+				? ctx.sessionManager.getSessionId()
+				: undefined;
+			const sameSession = rootInitialPromptSessionId === sessionId;
+			if (!sameSession && sessionId !== undefined) {
+				rootInitialPromptSubmitted = false;
+				rootInitialPromptSessionId = sessionId;
+				rootInitialPromptPending = false;
+			}
+			if (
+				!ORCHESTRATOR_MODE &&
+				shouldSubmitRootInitialPrompt(
+					rootAgentRuntime,
+					event.reason,
+					typeof ctx.sessionManager.getBranch === "function"
+						? ctx.sessionManager.getBranch()
+						: [],
+				) &&
+				!rootInitialPromptSubmitted &&
+				typeof pi.sendUserMessage === "function"
+			) {
+				rootInitialPromptSubmitted = true;
+				rootInitialPromptPending = true;
+				try {
+					pi.sendUserMessage(rootAgentRuntime!.definition.initialPrompt!.trim());
+				} catch (error) {
+					rootInitialPromptPending = false;
+					if (typeof ctx.ui?.notify === "function") {
+						ctx.ui.notify(
+							`Root agent ${JSON.stringify(requestedRootAgent)} initial prompt was not submitted: ${error instanceof Error ? error.message : String(error)}`,
+							"error",
+						);
+					}
+				}
+			}
+			return result;
+		};
+
+		// External definitions are discovered before root resolution so a named
+		// root can come from a registered provider as well as native files.
+		if (!pi.events) {
+			return finishSessionStart();
+		}
+		return discoverExternalAgentSources(
+			pi.events,
+			ctx.cwd,
+			event.reason,
+			ctx.isProjectTrusted(),
+		)
+			.then(finishSessionStart)
+			.catch(finishSessionStart);
 	});
 
 	const ORCHESTRATOR_BASE_PROMPT = `You are an orchestrator — a coordination agent that delegates software engineering work to specialized sub-agents. You do not inspect files, run commands, edit code, or perform implementation work yourself. Your job is to understand the request, direct sub-agents to execute the work, and synthesize their results.
@@ -281,6 +415,14 @@ Your most important job is synthesis: reading sub-agent outputs, understanding t
 			pendingAmbientRoster = null;
 		}
 
+		if (!ORCHESTRATOR_MODE && rootAgentRuntime) {
+			const systemPrompt = buildRootPrompt(event, rootAgentRuntime);
+			return {
+				...(rosterResult ?? {}),
+				systemPrompt,
+			};
+		}
+
 		if (!ORCHESTRATOR_MODE) {
 			return rosterResult;
 		}
@@ -297,7 +439,24 @@ Your most important job is synthesis: reading sub-agent outputs, understanding t
 		};
 	});
 
-	pi.on("input", () => {
+	pi.on("input", (event) => {
+		// A root initial prompt starts before Pi processes explicit CLI/stdin
+		// startup input. Queue that explicit input as a follow-up so it is not
+		// dropped by AgentSession.prompt's streaming guard.
+		if (
+			rootInitialPromptPending &&
+			event.source !== "extension" &&
+			typeof pi.sendUserMessage === "function"
+		) {
+			try {
+				pi.sendUserMessage(event.text, { deliverAs: "followUp" });
+				return { action: "handled" as const };
+			} catch {
+				// If the host cannot queue while the initial turn starts, let Pi
+				// process the explicit prompt normally instead of dropping it.
+				rootInitialPromptPending = false;
+			}
+		}
 		resetSubagentBatchStopRequest();
 		return { action: "continue" as const };
 	});
@@ -314,7 +473,14 @@ Your most important job is synthesis: reading sub-agent outputs, understanding t
 		const message = event?.message;
 		if (!message) return;
 		classifyAssistantMessageForMixedBatch(message, (agent, cwd) =>
-			agent ? loadAgentDefaults(agent, cwd) : null,
+			agent
+				? loadAgentDefaults(
+						agent,
+						cwd,
+						latestContext?.cwd ?? process.cwd(),
+						pi.events,
+					)
+				: null,
 		);
 	});
 
@@ -326,6 +492,8 @@ Your most important job is synthesis: reading sub-agent outputs, understanding t
 				? loadAgentDefaults(
 						input.agent,
 						typeof input.cwd === "string" ? input.cwd : undefined,
+						latestContext?.cwd ?? process.cwd(),
+						pi.events,
 					)
 				: null;
 		const agentError = getSubagentAgentRequirementError(input, agentDefs);
@@ -346,6 +514,7 @@ Your most important job is synthesis: reading sub-agent outputs, understanding t
 
 	pi.on("agent_end", () => {
 		resetSubagentBatchStopRequest();
+		rootInitialPromptPending = false;
 		markInitialPromptLaunchComplete();
 	});
 
@@ -383,7 +552,7 @@ Your most important job is synthesis: reading sub-agent outputs, understanding t
 	const shouldRegister = (name: string) => !deniedTools.has(name);
 
 	registerSubagentCoreTools(pi, shouldRegister, {
-		loadAgentDefaults: (agentName, cwd) => agentName ? loadAgentDefaults(agentName, undefined, cwd) : null,
+		loadAgentDefaults: (agentName, cwd) => agentName ? loadAgentDefaults(agentName, undefined, cwd, pi.events) : null,
 		resolveEffectiveSessionMode,
 		resolveTaskSessionMode,
 		launchBackgroundSubagent,
@@ -417,6 +586,7 @@ Your most important job is synthesis: reading sub-agent outputs, understanding t
 	registerSubagentCommands(pi, {
 		stopRunningSubagent,
 	});
+	registerRootAgentCommand(pi);
 
 	registerSubagentMessageRenderers(pi, formatElapsed);
 
