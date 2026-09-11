@@ -119,25 +119,28 @@ Each file is optional and has this shape:
 {"mainAgent": "reviewer"}
 ```
 
-Precedence is `--agent` → `PI_MAIN_AGENT` → `/agent`'s transient selection →
-project config → user config. Invalid JSON or a non-string `mainAgent` produces
-an actionable warning. An unknown selected name also warns and safely falls
-back to Pi's normal session, without spawning a child process. Persistent root
-defaults are ignored in child Pi processes, so existing child launch
-configuration remains authoritative.
+Precedence is `--agent` → `PI_MAIN_AGENT` → project config → user config.
+Invalid JSON or a non-string `mainAgent` produces an actionable warning. An
+unknown selected name also warns and safely falls back to Pi's normal session,
+without spawning a child process. Persistent root defaults are ignored in child
+Pi processes, so existing child launch configuration remains authoritative.
 
-Use `/agent` in an interactive session to inspect available profiles or select
-one for the next root session:
+Use `/summon <name>` to load a user-scoped agent from
+`~/.pi/agent/agents/<name>.md` into the current session:
 
 ```text
-/agent
-/agent reviewer
+/summon reviewer
 ```
 
-The command never fakes a live switch: the current session is unchanged because
-Pi cannot safely replace its model, tools, extension set, and cwd as one atomic
-operation. Start a new session or restart Pi after selecting a profile. An
-explicit `--agent` or `PI_MAIN_AGENT` selector cannot be overridden by `/agent`.
+The name is case-insensitive. Summoning does not reset or fork the session; the
+current conversation remains available, and the selected agent's body is
+appended to Pi's assembled system prompt. The selected model, thinking level,
+and tool policy are applied when present. The agent acknowledges the summon in
+the UI. Use `/clear` yourself when you want to start a clean conversation.
+
+`/summon` only selects definitions from the user agent directory. Project and
+external definitions remain available through startup root selection and child
+launches.
 
 Root-agent behavior in Phase 2:
 
@@ -148,10 +151,10 @@ unchanged.
 session. With no `tools` field, Pi's current active tools are preserved;
 `spawning: false` always removes only `subagent` and `subagent_resume`, even
 when an explicit tool set contains them. `deny-tools` is applied last.
-- `system-prompt: append` adds the definition body to Pi's assembled prompt;
-`system-prompt: replace` uses the definition body as the base and preserves
-`APPEND_SYSTEM.md` content. An omitted mode uses append behavior for the root
-body.
+- `/summon` always appends the definition body to the current Pi system
+prompt, regardless of the definition's `system-prompt` field. Startup root
+selection through `--agent`, `PI_MAIN_AGENT`, or `subagents.json` retains the
+configured `system-prompt` behavior.
 - `inject-skills` loads and injects skill content into the root prompt using the
 same skill resolver as children.
 - `initial-prompt` (or `initialPrompt`) submits one first user turn for an

@@ -6,6 +6,7 @@ import type { AgentDefaults } from "./definitions.ts";
 import {
 	getAgentConfigDir,
 	getEffectiveAgentDefinitions,
+	getGlobalAgentDefinitions,
 	loadAgentDefaults,
 } from "./definitions.ts";
 import {
@@ -29,6 +30,8 @@ export type RootAgentRuntime = {
 	definition: AgentDefaults;
 	injectedSkills?: string;
 	selection?: RootAgentSelection;
+	/** Summoned agents always append their identity to the current Pi prompt. */
+	promptMode?: "append";
 };
 
 function getRootAgentCliValue(pi: ExtensionAPI): string | boolean | undefined {
@@ -92,14 +95,17 @@ export async function prepareRootAgent(
 	ctx: ExtensionContext,
 	name: string,
 	selection?: RootAgentSelection,
+	promptMode?: "append",
 ): Promise<RootAgentRuntime | null> {
-	const definition = loadAgentDefaults(
-		name,
-		undefined,
-		ctx.cwd,
-		resolveSubagentCwd,
-		pi.events,
-	);
+	const definition = selection?.source === "command"
+		? getGlobalAgentDefinitions().find((agent) => agent.name === name) ?? null
+		: loadAgentDefaults(
+			name,
+			undefined,
+			ctx.cwd,
+			resolveSubagentCwd,
+			pi.events,
+		);
 	if (!definition) {
 		const configHint = selection?.source === "project-config"
 			? `${ctx.cwd}/.pi/subagents.json`
@@ -145,7 +151,7 @@ export async function prepareRootAgent(
 			);
 		}
 	}
-	return { name, definition, injectedSkills, selection };
+	return { name, definition, injectedSkills, selection, ...(promptMode ? { promptMode } : {}) };
 }
 
 export async function applyRootAgentPolicy(
@@ -156,6 +162,10 @@ export async function applyRootAgentPolicy(
 ): Promise<void> {
 	if (!runtime || orchestratorMode) return;
 	const { definition } = runtime;
+	// A model ref may carry its own `:effort`/thinking suffix. Keep the
+	// effective level from model resolution so Pi's editor/footer reflects the
+	// profile's actual setting, not only a separate `thinking:` field.
+	let thinking = definition.thinking;
 
 	if (definition.model) {
 		const resolved = resolveRootModel(
@@ -163,6 +173,7 @@ export async function applyRootAgentPolicy(
 			ctx.modelRegistry,
 			getCurrentModelRef(ctx),
 		);
+		if (resolved) thinking = resolved.thinking ?? thinking;
 		if (resolved && typeof pi.setModel === "function") {
 			try {
 				if (!(await pi.setModel(resolved.model))) {
@@ -187,9 +198,9 @@ export async function applyRootAgentPolicy(
 			);
 		}
 	}
-	if (definition.thinking && typeof pi.setThinkingLevel === "function") {
+	if (thinking && typeof pi.setThinkingLevel === "function") {
 		try {
-			pi.setThinkingLevel(definition.thinking as Parameters<ExtensionAPI["setThinkingLevel"]>[0]);
+			pi.setThinkingLevel(thinking as Parameters<ExtensionAPI["setThinkingLevel"]>[0]);
 		} catch (error) {
 			notifyRootAgent(
 				ctx,
@@ -230,7 +241,10 @@ export function shouldSubmitRootInitialPrompt(
 	);
 }
 
-export function registerRootAgentCommand(pi: ExtensionAPI): void {
+export function registerRootAgentCommand(
+	pi: ExtensionAPI,
+	onSummon?: (name: string, ctx: ExtensionContext) => Promise<RootAgentRuntime | null>,
+): void {
 	if (
 		process.env.PI_SUBAGENT_NAME?.trim() ||
 		process.env.PI_SUBAGENT_SESSION?.trim() ||
@@ -238,54 +252,56 @@ export function registerRootAgentCommand(pi: ExtensionAPI): void {
 	) return;
 	if (typeof pi.registerCommand !== "function") return;
 	try {
-		pi.registerCommand("agent", {
-			description: "Inspect or select a named root agent for the next root session",
+		pi.registerCommand("summon", {
+			description: "Load a named user agent without resetting the current session",
 			handler: async (args, ctx) => {
 				const requested = args.trim();
-				const definitions = getEffectiveAgentDefinitions(ctx.cwd, pi.events);
+				const definitions = getGlobalAgentDefinitions();
 				if (!requested) {
-					const selection = getRequestedRootAgentSelection(pi, ctx.cwd);
-					const current = selection.name ? `${selection.name} (${selection.source})` : "none";
-					const names = definitions.map((definition) => definition.name);
-					const diagnostics = selection.diagnostics.length
-						? ` Diagnostics: ${selection.diagnostics.join(" ")}`
-						: "";
 					notifyRootAgent(
 						ctx,
-						`Root agent: ${current}. Available: ${names.length > 0 ? names.join(", ") : "none"}.${diagnostics}`,
+						`Usage: /summon <name>. Available: ${definitions.length > 0 ? definitions.map((definition) => definition.name).join(", ") : "none"}.`,
 						"info",
 					);
 					return;
 				}
-				const match = definitions.find((definition) => definition.name === requested);
-				if (!match) {
+				const normalized = requested.toLocaleLowerCase();
+				const matches = definitions.filter(
+					(definition) => definition.name.toLocaleLowerCase() === normalized,
+				);
+				if (matches.length === 0) {
 					notifyRootAgent(
 						ctx,
-						getRootAgentDiagnostic(requested, `${getAgentConfigDir()}/agents or ${ctx.cwd}/.pi/agents`),
+						`Agent ${JSON.stringify(requested)} was not found in ${getAgentConfigDir()}/agents. Available: ${definitions.length > 0 ? definitions.map((definition) => definition.name).join(", ") : "none"}.`,
 						"error",
 					);
 					return;
 				}
-				const explicitCli = getRootAgentCliValue(pi);
-				const explicitEnv = process.env.PI_MAIN_AGENT?.trim();
-				if (typeof explicitCli === "string" && explicitCli.trim() || explicitEnv) {
+				if (matches.length > 1) {
 					notifyRootAgent(
 						ctx,
-						`Cannot override the explicit --agent/PI_MAIN_AGENT selector in this session. ${JSON.stringify(requested)} is valid; remove the explicit selector and restart Pi to use it.`,
-						"warning",
+						`Agent name ${JSON.stringify(requested)} is ambiguous; matching definitions: ${matches.map((definition) => definition.name).join(", ")}.`,
+						"error",
 					);
+					return;
+				}
+				const match = matches[0];
+				if (onSummon) {
+					const runtime = await onSummon(match.name, ctx);
+					if (!runtime) return;
+					notifyRootAgent(ctx, `${match.name} here, you asked for me?`, "info");
 					return;
 				}
 				setRootAgentCommandSelection(match.name);
 				notifyRootAgent(
 					ctx,
-					`Selected root agent ${JSON.stringify(match.name)} for the next root session. The current session is unchanged; start a new session or restart Pi to apply it.`,
+					`Selected root agent ${JSON.stringify(match.name)} for the next root session.`,
 					"info",
 				);
 			},
 		});
 	} catch {
-		// A host-owned /agent command wins. Do not make extension startup fail.
+		// A host may already own /summon. Do not make extension startup fail.
 	}
 }
 
@@ -293,10 +309,13 @@ export function buildRootPrompt(
 	event: { systemPrompt: string; systemPromptOptions?: { appendSystemPrompt?: string } },
 	runtime: RootAgentRuntime,
 ): string {
+	const definition = runtime.promptMode === "append"
+		? { ...runtime.definition, systemPromptMode: "append" as const }
+		: runtime.definition;
 	return buildRootSystemPrompt(
 		event.systemPrompt,
 		event.systemPromptOptions?.appendSystemPrompt,
-		runtime.definition,
+		definition,
 		runtime.injectedSkills,
 	);
 }

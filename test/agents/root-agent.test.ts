@@ -20,6 +20,7 @@ import {
 	mkdirSync,
 	writeFileSync,
 } from "../support/index.ts";
+import { buildRootPrompt } from "../../src/agents/root-agent-runtime.ts";
 
 describe("named root agent", { concurrency: 1 }, () => {
 	it("applies PI_MAIN_AGENT to the existing session without launching a child", async () => {
@@ -208,6 +209,24 @@ describe("named root agent", { concurrency: 1 }, () => {
 		assert.equal(loadAgentDefaults("camel", undefined, dir)?.initialPrompt, "Start here");
 	});
 
+	it("accepts Claude Code's effort field as the parent thinking level", () => {
+		const dir = createTestDir();
+		const configDir = join(dir, "agent-root");
+		mkdirSync(join(configDir, "agents"), { recursive: true });
+		writeFileSync(
+			join(configDir, "agents", "effort-agent.md"),
+			"---\nname: effort-agent\neffort: high\n---\nIdentity.",
+		);
+		const previous = process.env.PI_CODING_AGENT_DIR;
+		process.env.PI_CODING_AGENT_DIR = configDir;
+		try {
+			assert.equal(loadAgentDefaults("effort-agent", undefined, dir)?.thinking, "high");
+		} finally {
+			if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previous;
+		}
+	});
+
 	it("reports root fields that cannot safely be applied to the current Pi runtime", () => {
 		assert.deepEqual(
 			getRootAgentDeferredFields({ cwd: "../other", extensions: "none", skills: "review" }),
@@ -215,23 +234,29 @@ describe("named root agent", { concurrency: 1 }, () => {
 		);
 	});
 
-	it("registers /agent as a safe next-session selector", async () => {
+	it("registers /summon as a live, case-insensitive global-agent selector", async () => {
 		const dir = createTestDir();
-		const agentsDir = join(dir, ".pi", "agents");
+		const configDir = join(dir, "agent-root");
+		const agentsDir = join(configDir, "agents");
 		mkdirSync(agentsDir, { recursive: true });
-		writeFileSync(join(agentsDir, "reviewer.md"), "---\nname: reviewer\n---\nReview.");
+		writeFileSync(join(agentsDir, "kate.md"), "---\nname: Kate\n---\nYou are Kate.");
+		process.env.PI_CODING_AGENT_DIR = configDir;
 		let command: any;
 		const notifications: string[] = [];
+		const summoned: string[] = [];
 		const fakePi = {
-			getFlag: () => undefined,
-			registerCommand(name: string, options: any) { if (name === "agent") command = options; },
+			registerCommand(name: string, options: any) { if (name === "summon") command = options; },
 		};
-		registerRootAgentCommand(fakePi as any);
-		await command.handler("", {
+		registerRootAgentCommand(fakePi as any, async (name) => {
+			summoned.push(name);
+			return { name, definition: { body: "You are Kate." } } as any;
+		});
+		await command.handler("kAtE", {
 			cwd: dir,
 			ui: { notify(message: string) { notifications.push(message); } },
 		});
-		assert.match(notifications[0] ?? "", /Available: reviewer/);
+		assert.deepEqual(summoned, ["Kate"]);
+		assert.deepEqual(notifications, ["Kate here, you asked for me?"]);
 		assert.equal(getRootAgentCommandSelection(), undefined);
 		clearRootAgentCommandSelection();
 	});
@@ -310,6 +335,18 @@ describe("named root agent", { concurrency: 1 }, () => {
 			prompt,
 			"Identity\n\n<skill name=\"review\">Instructions</skill>",
 		);
+	});
+
+	it("always appends a summoned agent to the existing Pi prompt", () => {
+		const prompt = buildRootPrompt(
+			{ systemPrompt: "Pi base\n\nUser append", systemPromptOptions: { appendSystemPrompt: "User append" } },
+			{
+				name: "Kate",
+				definition: { body: "Kate identity", systemPromptMode: "replace" },
+				promptMode: "append",
+			} as any,
+		);
+		assert.equal(prompt, "Pi base\n\nUser append\n\nKate identity");
 	});
 
 	it("documents safe fallback for an unknown root agent", () => {

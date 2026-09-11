@@ -586,7 +586,20 @@ Your most important job is synthesis: reading sub-agent outputs, understanding t
 	registerSubagentCommands(pi, {
 		stopRunningSubagent,
 	});
-	registerRootAgentCommand(pi);
+	registerRootAgentCommand(pi, async (name, ctx) => {
+		const summoned = await prepareRootAgent(
+			pi,
+			ctx,
+			name,
+			{ source: "command" },
+			"append",
+		);
+		if (!summoned) return null;
+		rootAgentRuntime = summoned;
+		await applyRootAgentPolicy(pi, ctx, summoned, ORCHESTRATOR_MODE);
+		reportNamedHerdrAgent(summoned.name);
+		return summoned;
+	});
 
 	registerSubagentMessageRenderers(pi, formatElapsed);
 

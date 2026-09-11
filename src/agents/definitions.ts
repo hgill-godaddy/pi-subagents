@@ -24,6 +24,8 @@ export interface AgentDefaults {
 	injectSkills?: string;
 	extensions?: string;
 	thinking?: string;
+	/** Claude Code's spelling for Pi's thinking level. */
+	effort?: string;
 	denyTools?: string;
 	spawning?: boolean;
 	autoExit?: boolean;
@@ -108,6 +110,7 @@ function parseAgentDefinition(
 
 	const systemPromptRaw = get("system-prompt");
 	const initialPrompt = getBlock("initial-prompt") ?? getBlock("initialPrompt");
+	const thinkingRaw = get("thinking") ?? get("effort");
 	const extensionsRaw = get("extensions");
 	const injectSkillsRaw = get("inject-skills");
 	const flagsRaw = get("flags");
@@ -129,7 +132,8 @@ function parseAgentDefinition(
 		skills: get("skills"),
 		injectSkills: injectSkillsRaw,
 		extensions: extensionsRaw,
-		thinking: get("thinking"),
+		thinking: thinkingRaw,
+		effort: get("effort"),
 		denyTools: get("deny-tools"),
 		spawning: spawningRaw != null ? spawningRaw === "true" : false,
 		autoExit: autoExitRaw != null ? autoExitRaw === "true" : undefined,
@@ -177,33 +181,40 @@ function parseAgentDefinition(
 
 export type ResolveAgentCwd = (cwdHint: string | null, baseCwd: string) => string;
 
+function readAgentDefinitionsFromDirectory(
+	dir: string,
+	source: "project" | "global",
+	cwdBase: string,
+): ResolvedAgentDefinition[] {
+	if (!existsSync(dir)) return [];
+	return readdirSync(dir)
+		.filter((entry) => entry.endsWith(".md"))
+		.sort((a, b) => a.localeCompare(b))
+		.map((file) => parseAgentDefinition(join(dir, file), source, cwdBase))
+		.filter((definition): definition is ResolvedAgentDefinition => definition !== null);
+}
+
+/** Return only user-scoped definitions from the configured agent directory. */
+export function getGlobalAgentDefinitions(): ResolvedAgentDefinition[] {
+	const configDir = getAgentConfigDir();
+	return readAgentDefinitionsFromDirectory(join(configDir, "agents"), "global", configDir);
+}
+
 export function getEffectiveAgentDefinitions(
 	baseCwd = process.cwd(),
 	events?: EventBus,
 ): ResolvedAgentDefinition[] {
 	const configDir = getAgentConfigDir();
 	const agents = new Map<string, ResolvedAgentDefinition>();
-	const dirs = [
-		{
-			path: join(configDir, "agents"),
-			source: "global" as const,
-			cwdBase: configDir,
-		},
-		{
-			path: join(baseCwd, ".pi", "agents"),
-			source: "project" as const,
-			cwdBase: baseCwd,
-		},
-	];
-	for (const { path: dir, source, cwdBase } of dirs) {
-		if (!existsSync(dir)) continue;
-		for (const file of readdirSync(dir)
-			.filter((entry) => entry.endsWith(".md"))
-			.sort((a, b) => a.localeCompare(b))) {
-			const definition = parseAgentDefinition(join(dir, file), source, cwdBase);
-			if (!definition) continue;
-			agents.set(definition.name, definition);
-		}
+	for (const definition of getGlobalAgentDefinitions()) {
+		agents.set(definition.name, definition);
+	}
+	for (const definition of readAgentDefinitionsFromDirectory(
+		join(baseCwd, ".pi", "agents"),
+		"project",
+		baseCwd,
+	)) {
+		agents.set(definition.name, definition);
 	}
 
 	// Native .pi definitions retain their historical precedence: project wins

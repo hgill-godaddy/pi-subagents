@@ -57,9 +57,9 @@ export function resolveRootAgentName(
 /**
  * Resolve root-agent selection without changing Pi's settings files.
  *
- * Precedence is explicit CLI flag, PI_MAIN_AGENT, an in-process `/agent`
+ * Precedence is explicit CLI flag, PI_MAIN_AGENT, an in-process command
  * selection, project config, then user config. The command slot is deliberately
- * transient: it applies only to a later root session in this Pi process.
+ * transient and is retained only for compatibility with non-live callers.
  */
 export function resolveRootAgentSelection(
 	cliValue: string | boolean | undefined,
